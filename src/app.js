@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import cors from 'cors';
 import swaggerUi from 'swagger-ui-express';
-import { env } from './config/env.js';
+import { env, isOriginAllowed, parseCorsOrigins } from './config/env.js';
 import { checkDatabase } from './db/pool.js';
 import { checkRedis } from './redis/client.js';
 import { dispatchQueue } from './queues/dispatch.queue.js';
@@ -13,7 +14,10 @@ import { errorHandler, notFoundHandler } from './middleware/error.js';
 import authRoutes from './modules/auth/auth.routes.js';
 import evalRoutes from './modules/eval/eval.routes.js';
 import ordersRoutes from './modules/orders/orders.routes.js';
-import paymentsRoutes from './modules/payments/payments.routes.js';
+import paymentsRoutes, {
+  handleLegacyPaymentWebhook,
+  handleRazorpayWebhook,
+} from './modules/payments/payments.routes.js';
 import ridersRoutes from './modules/riders/riders.routes.js';
 import supportRoutes from './modules/support/support.routes.js';
 
@@ -28,29 +32,28 @@ export function createApp() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Simple CORS middleware for browser / Swagger / live demo clients
-  app.use(function corsMiddleware(req, res, next) {
-    const allowedOrigin = env.CORS_ORIGIN;
-    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-    res.setHeader(
-      'Access-Control-Allow-Methods',
-      'GET,POST,PATCH,PUT,DELETE,OPTIONS'
-    );
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Signature, Idempotency-Key'
-    );
-    if (req.method === 'OPTIONS') {
-      return res.status(204).end();
-    }
-    return next();
-  });
-
-  // IMPORTANT: Raw-body payment webhook MUST be mounted BEFORE global express.json()
+  // CORS driven by comma-separated CORS_ORIGINS (default http://localhost:5173)
   app.use(
-    '/api/payments',
+    cors({
+      origin(origin, callback) {
+        const allowedPatterns = parseCorsOrigins(env.CORS_ORIGINS);
+        return callback(null, isOriginAllowed(origin, allowedPatterns));
+      },
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Signature'],
+    })
+  );
+
+  // IMPORTANT: Raw-body payment webhooks MUST be mounted BEFORE global express.json()
+  app.post(
+    '/api/payments/webhook',
     express.raw({ type: 'application/json', limit: '2mb' }),
-    paymentsRoutes
+    handleLegacyPaymentWebhook
+  );
+  app.post(
+    '/api/payments/razorpay/webhook',
+    express.raw({ type: 'application/json', limit: '2mb' }),
+    handleRazorpayWebhook
   );
 
   // Global JSON parser for all remaining routes
@@ -125,6 +128,7 @@ export function createApp() {
   app.use('/api/auth', authRoutes);
   app.use('/api/eval', evalRoutes);
   app.use('/api/orders', ordersRoutes);
+  app.use('/api/payments', paymentsRoutes);
   app.use('/api/riders', ridersRoutes);
   app.use('/api/support', supportRoutes);
 

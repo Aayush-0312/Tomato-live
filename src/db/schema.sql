@@ -135,3 +135,11 @@ CREATE INDEX IF NOT EXISTS idx_order_history_order_id ON order_status_history (o
 CREATE INDEX IF NOT EXISTS idx_dispatch_offers_rider_status ON dispatch_offers (rider_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_offers_order_status ON dispatch_offers (order_id, status);
 CREATE INDEX IF NOT EXISTS idx_riders_capacity ON riders (active_orders, capacity);
+
+-- Additive migrations for existing Neon/Postgres databases (safe to re-run)
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_order_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_payment_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_orders_razorpay_order_id
+  ON orders (razorpay_order_id)
+  WHERE razorpay_order_id IS NOT NULL;

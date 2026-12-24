@@ -30,6 +30,8 @@ export function mapOrderRow(row) {
     delivery_lng: row.delivery_lng,
     delivery_address: row.delivery_address,
     payment_status: row.payment_status,
+    razorpay_order_id: row.razorpay_order_id || null,
+    razorpay_payment_id: row.razorpay_payment_id || null,
     eta_minutes: row.eta_minutes,
     ready_at: row.ready_at,
     assigned_at: row.assigned_at,

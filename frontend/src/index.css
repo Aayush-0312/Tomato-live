@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@theme {
+  --color-tomato-50: #fff1f2;
+  --color-tomato-100: #ffe4e6;
+  --color-tomato-200: #fecdd3;
+  --color-tomato-500: #e23744;
+  --color-tomato-600: #cb202d;
+  --color-tomato-700: #a51622;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+  }
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Keep Leaflet map controls clean beneath sticky header/modals */
+.leaflet-container {
+  font-family: var(--font-sans);
+  z-index: 1;
+}
+
+.rider-pulse-pin {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rider-pulse-ring {
+  position: absolute;
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  background: rgba(226, 55, 68, 0.25);
+  animation: riderPulse 1.8s ease-out infinite;
+}
+
+@keyframes riderPulse {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}

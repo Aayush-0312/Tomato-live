@@ -18,12 +18,14 @@
     "@google/genai": "latest",
     "bcryptjs": "latest",
     "bullmq": "latest",
+    "cors": "^2.8.6",
     "dotenv": "latest",
     "express": "^5.0.0",
     "express-rate-limit": "latest",
     "ioredis": "latest",
     "jsonwebtoken": "latest",
     "pg": "latest",
+    "razorpay": "^2.9.9",
     "swagger-ui-express": "latest",
     "zod": "latest"
   }

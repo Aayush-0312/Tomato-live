@@ -2,14 +2,25 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
-import { withTransaction } from '../../db/pool.js';
+import { pool } from '../../db/pool.js';
 import { AppError } from '../../middleware/error.js';
-import { publishOrderEvent } from '../../realtime/tracking.pubsub.js';
-import { mapOrderRow, recordStatusHistory } from '../orders/orders.service.js';
+import { requireAuth } from '../../middleware/auth.js';
+import { validateBody } from '../../middleware/validate.js';
+import { getOrderById } from '../orders/orders.service.js';
+import {
+  getRazorpayClient,
+  requireRazorpayConfigured,
+  requireRazorpayWebhookConfigured,
+  verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature,
+  recordStandalonePaymentEvent,
+  settleOrderPayment,
+} from './payments.service.js';
 
 const router = Router();
 
 const MAX_TIMESTAMP_SKEW_SEC = 300;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const webhookPayloadSchema = z.object({
   id: z.string().min(1).max(200),
@@ -23,7 +34,18 @@ const webhookPayloadSchema = z.object({
     .optional(),
 });
 
-// Verifies X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+const razorpayOrderSchema = z.object({
+  order_id: z.string().uuid(),
+});
+
+const razorpayVerifySchema = z.object({
+  order_id: z.string().uuid(),
+  razorpay_order_id: z.string().min(1).max(120),
+  razorpay_payment_id: z.string().min(1).max(120),
+  razorpay_signature: z.string().min(1).max(256),
+});
+
+// Verifies legacy hackathon X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
 function verifyTimestampedSignature(rawBodyBuffer, signatureHeader) {
   if (!signatureHeader || typeof signatureHeader !== 'string') {
     return { valid: false, reason: 'Missing X-Signature header.' };
@@ -72,8 +94,14 @@ function verifyTimestampedSignature(rawBodyBuffer, signatureHeader) {
     : { valid: false, reason: 'HMAC-SHA256 signature mismatch.' };
 }
 
+function assertOwningCustomer(user, order) {
+  if (user.role !== 'customer' || order.customer_id !== user.id) {
+    throw new AppError(403, 'FORBIDDEN', 'Only the owning customer can pay for this order.');
+  }
+}
+
 // POST /api/payments/webhook — MUST be mounted with express.raw({ type: 'application/json' }) BEFORE express.json()
-router.post('/webhook', async (req, res) => {
+export async function handleLegacyPaymentWebhook(req, res) {
   const rawBody = req.body;
   if (!Buffer.isBuffer(rawBody)) {
     throw new AppError(
@@ -107,17 +135,13 @@ router.post('/webhook', async (req, res) => {
 
   const { id: eventId, type: eventType, data } = parsed.data;
 
-  // Unknown event types: verify, record idempotently if needed, and return 200
+  // Unknown event types: verify, record idempotently, and return 200
   if (eventType !== 'payment.succeeded') {
-    const inserted = await withTransaction(async (client) => {
-      const ins = await client.query(
-        `INSERT INTO payment_events (event_id, order_id, event_type, amount, signature_valid, raw_payload)
-         VALUES ($1, NULL, $2, $3, TRUE, $4::jsonb)
-         ON CONFLICT (event_id) DO NOTHING
-         RETURNING event_id`,
-        [eventId, eventType, data?.amount ?? null, JSON.stringify(jsonPayload)]
-      );
-      return ins.rowCount > 0;
+    const inserted = await recordStandalonePaymentEvent({
+      eventId,
+      eventType,
+      amount: data?.amount ?? null,
+      rawPayload: jsonPayload,
     });
     return res.status(200).json({ received: true, duplicate: !inserted });
   }
@@ -133,93 +157,253 @@ router.post('/webhook', async (req, res) => {
     );
   }
 
-  const outcome = await withTransaction(async (client) => {
-    const orderRes = await client.query(
-      'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
-      [orderId]
-    );
-    if (orderRes.rows.length === 0) {
-      throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found for webhook.');
-    }
-
-    const order = orderRes.rows[0];
-
-    // Check replay FIRST so valid replays return duplicate: true without mutating state
-    const existingEvent = await client.query(
-      'SELECT event_id FROM payment_events WHERE event_id = $1',
-      [eventId]
-    );
-    if (existingEvent.rows.length > 0) {
-      return { duplicate: true, order: mapOrderRow(order), transitioned: false };
-    }
-
-    // Reject amount mismatch safely
-    if (Math.abs(Number(amount) - Number(order.total)) >= 0.01) {
-      throw new AppError(
-        400,
-        'AMOUNT_MISMATCH',
-        `Payment amount (${Number(amount)}) does not match order total (${Number(order.total)}).`
-      );
-    }
-
-    // Idempotent insert into payment_events (PK event_id)
-    const eventInsert = await client.query(
-      `INSERT INTO payment_events (event_id, order_id, event_type, amount, signature_valid, raw_payload)
-       VALUES ($1, $2, $3, $4, TRUE, $5::jsonb)
-       ON CONFLICT (event_id) DO NOTHING
-       RETURNING event_id`,
-      [eventId, orderId, eventType, Number(amount), JSON.stringify(jsonPayload)]
-    );
-
-    if (eventInsert.rowCount === 0) {
-      return { duplicate: true, order: mapOrderRow(order), transitioned: false };
-    }
-
-    // Transition PLACED -> ACCEPTED atomically ONLY on payment.succeeded
-    let updatedOrder = order;
-    let transitioned = false;
-    if (order.status === 'PLACED') {
-      const updRes = await client.query(
-        `UPDATE orders
-         SET status = 'ACCEPTED',
-             payment_status = 'PAID',
-             version = version + 1,
-             updated_at = NOW()
-         WHERE id = $1
-         RETURNING *`,
-        [orderId]
-      );
-      updatedOrder = updRes.rows[0];
-      transitioned = true;
-
-      await recordStatusHistory(client, {
-        orderId,
-        fromStatus: 'PLACED',
-        toStatus: 'ACCEPTED',
-        actorRole: 'payment_webhook',
-        reason: `Payment succeeded (${eventId})`,
-        metadata: { event_id: eventId, amount: Number(amount) },
-      });
-    }
-
-    return {
-      duplicate: false,
-      order: mapOrderRow(updatedOrder),
-      transitioned,
-    };
+  const outcome = await settleOrderPayment({
+    orderId,
+    eventId,
+    eventType,
+    amount: Number(amount),
+    rawPayload: jsonPayload,
+    actorRole: 'payment_webhook',
+    reason: `Payment succeeded (${eventId})`,
   });
-
-  if (outcome.transitioned) {
-    await publishOrderEvent(orderId, 'status_update', {
-      from_status: 'PLACED',
-      status: 'ACCEPTED',
-      payment_status: 'PAID',
-    }).catch(() => {});
-  }
 
   return res.status(200).json({
     received: true,
     duplicate: outcome.duplicate,
+  });
+}
+
+// POST /api/payments/razorpay/webhook — MUST be mounted with express.raw({ type: 'application/json' }) BEFORE express.json()
+export async function handleRazorpayWebhook(req, res) {
+  requireRazorpayWebhookConfigured();
+
+  const rawBody = req.body;
+  if (!Buffer.isBuffer(rawBody)) {
+    throw new AppError(
+      400,
+      'INVALID_RAW_BODY',
+      'Razorpay webhook endpoint requires raw JSON body.'
+    );
+  }
+
+  const signature = req.headers['x-razorpay-signature'];
+  if (!verifyRazorpayWebhookSignature(rawBody, signature)) {
+    throw new AppError(401, 'INVALID_SIGNATURE', 'Invalid X-Razorpay-Signature header.');
+  }
+
+  let jsonPayload;
+  try {
+    jsonPayload = JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    throw new AppError(400, 'INVALID_JSON', 'Razorpay webhook payload is not valid JSON.');
+  }
+
+  const eventType = typeof jsonPayload?.event === 'string' ? jsonPayload.event : 'unknown';
+  const headerEventId = req.headers['x-razorpay-event-id'];
+  const eventId =
+    typeof headerEventId === 'string' && headerEventId.trim()
+      ? `razorpay:evt:${headerEventId.trim()}`
+      : `razorpay:body:${crypto.createHash('sha256').update(rawBody).digest('hex')}`;
+
+  if (eventType !== 'payment.captured' && eventType !== 'order.paid') {
+    const inserted = await recordStandalonePaymentEvent({
+      eventId,
+      eventType,
+      rawPayload: jsonPayload,
+    });
+    return res.status(200).json({ received: true, duplicate: !inserted });
+  }
+
+  const paymentEntity = jsonPayload?.payload?.payment?.entity || null;
+  const orderEntity = jsonPayload?.payload?.order?.entity || null;
+
+  const razorpayOrderId = paymentEntity?.order_id || orderEntity?.id || null;
+  const razorpayPaymentId = paymentEntity?.id || null;
+  const amountPaise =
+    paymentEntity?.amount ?? orderEntity?.amount_paid ?? orderEntity?.amount ?? null;
+  const amountInr =
+    amountPaise !== null && !Number.isNaN(Number(amountPaise))
+      ? Number(amountPaise) / 100
+      : null;
+
+  const candidateOrderId =
+    paymentEntity?.notes?.order_id ||
+    orderEntity?.notes?.order_id ||
+    orderEntity?.receipt ||
+    null;
+
+  // Match by stored razorpay_order_id first, then fall back to internal order UUID in notes/receipt
+  let orderId = null;
+  if (razorpayOrderId) {
+    const byRzp = await pool.query(
+      'SELECT id FROM orders WHERE razorpay_order_id = $1 LIMIT 1',
+      [razorpayOrderId]
+    );
+    if (byRzp.rows.length > 0) {
+      orderId = byRzp.rows[0].id;
+    }
+  }
+  if (!orderId && typeof candidateOrderId === 'string' && UUID_REGEX.test(candidateOrderId)) {
+    const byId = await pool.query('SELECT id FROM orders WHERE id = $1 LIMIT 1', [
+      candidateOrderId,
+    ]);
+    if (byId.rows.length > 0) {
+      orderId = byId.rows[0].id;
+    }
+  }
+
+  if (!orderId) {
+    const inserted = await recordStandalonePaymentEvent({
+      eventId,
+      eventType,
+      amount: amountInr,
+      rawPayload: jsonPayload,
+    });
+    return res.status(200).json({ received: true, duplicate: !inserted });
+  }
+
+  const outcome = await settleOrderPayment({
+    orderId,
+    eventId,
+    eventType,
+    amount: amountInr,
+    rawPayload: jsonPayload,
+    actorRole: 'razorpay_webhook',
+    reason: `Razorpay ${eventType} (${razorpayPaymentId || eventId})`,
+    razorpayOrderId,
+    razorpayPaymentId,
+  });
+
+  return res.status(200).json({
+    received: true,
+    duplicate: outcome.duplicate,
+  });
+}
+
+// POST /api/payments/razorpay/order — create a Razorpay Test Mode order for a PLACED Tomato Live order
+router.post('/razorpay/order', requireAuth, validateBody(razorpayOrderSchema), async (req, res) => {
+  requireRazorpayConfigured();
+
+  const order = await getOrderById(req.validatedBody.order_id);
+  assertOwningCustomer(req.user, order);
+
+  if (order.status !== 'PLACED') {
+    throw new AppError(
+      409,
+      'ILLEGAL_TRANSITION',
+      `Cannot start Razorpay checkout for order in status ${order.status}.`,
+      { status: order.status }
+    );
+  }
+
+  // Razorpay expects amount in smallest currency unit (paise for INR)
+  const amount = Math.round(Number(order.total) * 100);
+  if (amount < 100) {
+    throw new AppError(
+      400,
+      'INVALID_AMOUNT',
+      'Order total must be at least INR 1.00 to create a Razorpay order.'
+    );
+  }
+
+  const razorpay = getRazorpayClient();
+  let rzpOrder;
+  try {
+    rzpOrder = await razorpay.orders.create({
+      amount,
+      currency: 'INR',
+      receipt: order.id,
+      notes: {
+        order_id: order.id,
+      },
+    });
+  } catch (err) {
+    console.error('[razorpay] order creation failed:', err?.error?.description || err.message);
+    throw new AppError(
+      502,
+      'RAZORPAY_ERROR',
+      err?.error?.description || 'Failed to create Razorpay order.'
+    );
+  }
+
+  const updRes = await pool.query(
+    `UPDATE orders
+     SET razorpay_order_id = $2,
+         updated_at = NOW()
+     WHERE id = $1 AND status = 'PLACED'
+     RETURNING id`,
+    [order.id, rzpOrder.id]
+  );
+
+  if (updRes.rowCount === 0) {
+    throw new AppError(
+      409,
+      'ILLEGAL_TRANSITION',
+      'Order status changed before Razorpay checkout could be saved.'
+    );
+  }
+
+  return res.status(200).json({
+    order_id: order.id,
+    razorpay_order_id: rzpOrder.id,
+    amount,
+    currency: 'INR',
+    key_id: env.RAZORPAY_KEY_ID,
+  });
+});
+
+// POST /api/payments/razorpay/verify — verify Checkout HMAC signature and move PLACED -> ACCEPTED idempotently
+router.post('/razorpay/verify', requireAuth, validateBody(razorpayVerifySchema), async (req, res) => {
+  requireRazorpayConfigured();
+
+  const {
+    order_id: orderId,
+    razorpay_order_id: razorpayOrderId,
+    razorpay_payment_id: razorpayPaymentId,
+    razorpay_signature: razorpaySignature,
+  } = req.validatedBody;
+
+  const order = await getOrderById(orderId);
+  assertOwningCustomer(req.user, order);
+
+  if (!order.razorpay_order_id || order.razorpay_order_id !== razorpayOrderId) {
+    throw new AppError(
+      400,
+      'RAZORPAY_ORDER_MISMATCH',
+      'razorpay_order_id does not match this order.'
+    );
+  }
+
+  const signatureOk = verifyRazorpayPaymentSignature({
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+  });
+  if (!signatureOk) {
+    throw new AppError(401, 'INVALID_SIGNATURE', 'Invalid Razorpay payment signature.');
+  }
+
+  const outcome = await settleOrderPayment({
+    orderId,
+    eventId: `razorpay:payment:${razorpayPaymentId}`,
+    eventType: 'razorpay.payment.verified',
+    amount: Number(order.total),
+    rawPayload: {
+      order_id: orderId,
+      razorpay_order_id: razorpayOrderId,
+      razorpay_payment_id: razorpayPaymentId,
+    },
+    actorId: req.user.id,
+    actorRole: 'razorpay_checkout',
+    reason: `Razorpay payment verified (${razorpayPaymentId})`,
+    razorpayOrderId,
+    razorpayPaymentId,
+  });
+
+  return res.status(200).json({
+    received: true,
+    duplicate: outcome.duplicate,
+    order: outcome.order,
   });
 });
 

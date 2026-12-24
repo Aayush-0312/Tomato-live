@@ -34,5 +34,13 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
-      - key: CORS_ORIGIN
-        value: "*"
+      # Set Razorpay Test Mode credentials in Render dashboard (leave unset if unused)
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      # Comma-separated frontend origins, e.g. https://your-app.vercel.app,http://localhost:5173
+      - key: CORS_ORIGINS
+        sync: false

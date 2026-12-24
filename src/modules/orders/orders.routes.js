@@ -76,7 +76,7 @@ router.post('/', requireAuth, validateBody(createOrderSchema), async (req, res) 
   res.status(duplicate ? 200 : 201).json(order);
 });
 
-// GET /api/orders — list current user's orders
+// GET /api/orders — role-scoped order list (customer: own, restaurant: own, rider: assigned, admin: all)
 router.get('/', requireAuth, async (req, res) => {
   let query;
   let params;
@@ -87,7 +87,17 @@ router.get('/', requireAuth, async (req, res) => {
   } else if (req.user.role === 'rider') {
     query = 'SELECT * FROM orders WHERE rider_id = $1 ORDER BY created_at DESC LIMIT 100';
     params = [req.user.id];
+  } else if (req.user.role === 'restaurant') {
+    // Only return orders belonging to restaurants owned by this user
+    query = `SELECT o.*
+             FROM orders o
+             JOIN restaurants r ON r.id = o.restaurant_id
+             WHERE r.owner_id = $1
+             ORDER BY o.created_at DESC
+             LIMIT 100`;
+    params = [req.user.id];
   } else {
+    // admin sees all orders
     query = 'SELECT * FROM orders ORDER BY created_at DESC LIMIT 100';
     params = [];
   }
