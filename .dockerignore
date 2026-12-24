@@ -1,0 +1,7 @@
+node_modules
+.env
+*.log
+code.zip
+_tmp_ref
+.git
+coverage

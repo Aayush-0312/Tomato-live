@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: tomato-live-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      # Set Neon Free Postgres connection string (with ?sslmode=require) in Render dashboard
+      - key: DATABASE_URL
+        sync: false
+      # Set Render Key Value / Redis Cloud URL in Render dashboard
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: OFFER_TIMEOUT_MS
+        value: "30000"
+      - key: DISPATCH_MAX_MS
+        value: "120000"
+      - key: RIDER_TTL_SECONDS
+        value: "60"
+      - key: RIDER_SWEEP_INTERVAL_MS
+        value: "15000"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: CORS_ORIGIN
+        value: "*"

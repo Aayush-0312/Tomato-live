@@ -1,0 +1,30 @@
+{
+  "name": "tomato-live-backend",
+  "version": "1.0.0",
+  "description": "Tomato Live: real-time order dispatch, live SSE tracking, idempotent payments, and AI delay support backend",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "migrate": "node src/db/migrate.js",
+    "test": "node --test",
+    "simulate": "node scripts/simulate.js"
+  },
+  "dependencies": {
+    "@google/genai": "latest",
+    "bcryptjs": "latest",
+    "bullmq": "latest",
+    "dotenv": "latest",
+    "express": "^5.0.0",
+    "express-rate-limit": "latest",
+    "ioredis": "latest",
+    "jsonwebtoken": "latest",
+    "pg": "latest",
+    "swagger-ui-express": "latest",
+    "zod": "latest"
+  }
+}

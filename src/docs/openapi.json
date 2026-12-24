@@ -1,0 +1,280 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Tomato Live API",
+    "version": "1.1.0",
+    "description": "Real-time order dispatch, atomic row-locked rider acceptance, timestamped HMAC payment webhooks, pure-Redis 5s tracking pings, live SSE streams, and Gemini 3.5 Flash-Lite tool-calling support."
+  },
+  "servers": [{ "url": "/", "description": "Current server" }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "details": { "nullable": true }
+            },
+            "required": ["code", "message", "details"]
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "required": ["id", "status", "total"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "status": {
+            "type": "string",
+            "enum": ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+          },
+          "total": { "type": "number", "example": 350.0 },
+          "dispatch_status": { "type": "string" },
+          "delay_reason": { "type": "string", "nullable": true },
+          "rider_id": { "type": "string", "format": "uuid", "nullable": true },
+          "eta_minutes": { "type": "integer", "nullable": true }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Health and dependency status",
+        "responses": {
+          "200": { "description": "All dependencies healthy" },
+          "503": { "description": "Degraded" }
+        }
+      }
+    },
+    "/api/auth/register": {
+      "post": {
+        "summary": "Register customer, restaurant, or rider",
+        "responses": {
+          "201": { "description": "Created with JWT" },
+          "409": { "description": "Email already exists" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "summary": "Login and receive JWT",
+        "responses": {
+          "200": { "description": "Authenticated" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/api/eval/actors": {
+      "post": {
+        "summary": "Seed evaluation riders, restaurants, and customers (gated ONLY by ENABLE_EVAL_HOOKS=true; no auth or secret header)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "riders": { "type": "integer", "example": 2 },
+                  "restaurants": { "type": "integer", "example": 1 },
+                  "customers": { "type": "integer", "example": 1 },
+                  "near": {
+                    "type": "object",
+                    "properties": {
+                      "lat": { "type": "number", "example": 12.9716 },
+                      "lng": { "type": "number", "example": 77.5946 }
+                    }
+                  },
+                  "rider_capacity": { "type": "integer", "default": 2 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Returns { riders: [{ id, token, capacity }], restaurants: [{ id, token }], customers: [{ id, token }] }" },
+          "404": { "description": "Disabled when ENABLE_EVAL_HOOKS is not true" }
+        }
+      }
+    },
+    "/api/orders": {
+      "post": {
+        "summary": "Place a new order (customer only, requires Idempotency-Key header)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "201": { "description": "Order created with status PLACED and server-computed numeric total" },
+          "200": { "description": "Idempotent replay returning existing order" },
+          "400": { "description": "Missing Idempotency-Key or validation error" }
+        }
+      },
+      "get": {
+        "summary": "List orders for current user",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Orders list" } }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "summary": "Get order details and live rider location",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Order JSON with id, status, numeric total" } }
+      }
+    },
+    "/api/orders/{id}/status": {
+      "post": {
+        "summary": "Transition order status (PLACED -> ACCEPTED forbidden via HTTP; ACCEPTED -> READY enqueues async BullMQ dispatch)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                  "status": { "type": "string", "enum": ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
+                  "reason": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated order JSON" },
+          "409": { "description": "ILLEGAL_TRANSITION" }
+        }
+      }
+    },
+    "/api/orders/{id}/history": {
+      "get": {
+        "summary": "Get chronological order status audit history",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "History list" } }
+      }
+    },
+    "/api/orders/{id}/track": {
+      "get": {
+        "summary": "Live SSE tracking stream (Bearer header or ?token=<jwt>)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "token", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "text/event-stream" } }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "summary": "Raw-body HMAC-SHA256 payment webhook (X-Signature: t=<unix>,v1=<hex>)",
+        "parameters": [
+          { "name": "X-Signature", "in": "header", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id", "type"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "type": { "type": "string", "example": "payment.succeeded" },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "format": "uuid" },
+                      "amount": { "type": "number" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "{ received: true, duplicate: boolean }" },
+          "400": { "description": "AMOUNT_MISMATCH or validation error" },
+          "401": { "description": "INVALID_SIGNATURE or stale timestamp (>300s)" }
+        }
+      }
+    },
+    "/api/riders/{id}/location": {
+      "post": {
+        "summary": "Hot-path 5s rider location ping (pure Redis pipeline + live ETA broadcast)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Location updated in Redis" } }
+      }
+    },
+    "/api/riders/{id}/offers": {
+      "get": {
+        "summary": "List active non-expired PENDING offers for rider",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "{ offers: [{ offer_id, order_id, ... }] }" } }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      "post": {
+        "summary": "Atomically accept offer (order -> offer -> rider FOR UPDATE locks)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "offerId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Offer accepted and order assigned" },
+          "409": { "description": "OFFER_EXPIRED, OFFER_ALREADY_RESOLVED, RIDER_AT_CAPACITY, or RIDER_OFFLINE" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/reject": {
+      "post": {
+        "summary": "Reject offer and immediately dispatch next nearest rider",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "offerId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": { "200": { "description": "Offer rejected" } }
+      }
+    },
+    "/api/support/ask": {
+      "post": {
+        "summary": "Order delay support (Gemini 3.5 Flash-Lite real tool-calling loop with grounded DB fallback)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                  "order_id": { "type": "string", "format": "uuid" },
+                  "question": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Grounded reply with ai_fallback flag" } }
+      }
+    }
+  }
+}
